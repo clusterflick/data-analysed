@@ -5,7 +5,7 @@ const { getAttributesFor } = require("./utils");
 const { isKnownMismatch } = require("./common/known-mismatches");
 const { writeBadge } = require("./common/badge");
 const {
-  verifyCineworldListing,
+  createCineworldVerifier,
   verifyNickelListing,
   verifyVueListing,
   verifyCurzonListing,
@@ -17,7 +17,6 @@ const {
   verifyCastleCinemaListing,
 } = require("./verify-listings");
 
-const CW_VERIFY_CAP = 25;
 const NICKEL_VERIFY_CAP = 25;
 const VUE_VERIFY_CAP = 25;
 const CURZON_VERIFY_CAP = 25;
@@ -590,6 +589,7 @@ function matchByUrlAndTime(
 
 function matchScreenings(cgFlat, ourFlat, venueId = "") {
   const matchedPerfs = [];
+  const movedPerfs = [];
   const cgOnly = [];
   const ourOnly = [];
 
@@ -773,6 +773,36 @@ function matchScreenings(cgFlat, ourFlat, venueId = "") {
     }
   }
 
+  // Last: moved sessions. A venue that retimes a session keeps its booking
+  // link (Curzon's /ticketing/seats/CAM1-46711/ moved from 13:40 to 15:00), so
+  // CG and we hold the same session at different times and none of the passes
+  // above pair them. Pair what's left by booking link alone, but only links
+  // that are unique on both sides: a link shared by several performances (an
+  // event page, TicketSource) says nothing about which one moved. These are
+  // reported apart from matches and are not counted as missing.
+  const countLinks = (links) => {
+    const counts = new Map();
+    for (const link of links) {
+      if (link) counts.set(link, (counts.get(link) || 0) + 1);
+    }
+    return counts;
+  };
+  const cgLinkCounts = countLinks(cgNormUrls);
+  const ourLinkCounts = countLinks(ourNormUrls);
+  const ourIdxByLink = new Map(
+    ourNormUrls.map((link, oi) => [link, oi]).filter(([link]) => link),
+  );
+  for (let ci = 0; ci < cgFlat.length; ci++) {
+    const link = cgNormUrls[ci];
+    if (usedCgIdx.has(ci) || !link) continue;
+    if (cgLinkCounts.get(link) !== 1 || ourLinkCounts.get(link) !== 1) continue;
+    const oi = ourIdxByLink.get(link);
+    if (usedOurIdx.has(oi)) continue;
+    usedCgIdx.add(ci);
+    usedOurIdx.add(oi);
+    movedPerfs.push({ cg: cgFlat[ci], ours: ourFlat[oi] });
+  }
+
   for (let ci = 0; ci < cgFlat.length; ci++) {
     if (!usedCgIdx.has(ci)) cgOnly.push(cgFlat[ci]);
   }
@@ -780,7 +810,7 @@ function matchScreenings(cgFlat, ourFlat, venueId = "") {
     if (!usedOurIdx.has(oi)) ourOnly.push(ourFlat[oi]);
   }
 
-  return { matchedPerfs, cgOnly, ourOnly };
+  return { matchedPerfs, movedPerfs, cgOnly, ourOnly };
 }
 
 // ---------------------------------------------------------------------------
@@ -799,7 +829,7 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
     (p) => p.time >= nowMs,
   );
 
-  const { matchedPerfs, cgOnly, ourOnly } = matchScreenings(
+  const { matchedPerfs, movedPerfs, cgOnly, ourOnly } = matchScreenings(
     cgFlat,
     ourFlat,
     venueId,
@@ -823,21 +853,30 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
     if (cgOnlyGenuine.length > cap) {
       cgOnlyStaleWarning = `Too many to verify (${cgOnlyGenuine.length} > cap ${cap}), shown unverified`;
     } else {
-      const results = await Promise.all(
-        cgOnlyGenuine.map(async (s) => {
-          const valid = s.link ? await verifyFn(s.link, s) : true;
-          return { s, valid };
-        }),
-      );
+      let results;
+      try {
+        results = await Promise.all(
+          cgOnlyGenuine.map(async (s) => {
+            const valid = s.link ? await verifyFn(s.link, s) : true;
+            return { s, valid };
+          }),
+        );
+      } catch (err) {
+        // A verifier that can't reach the venue at all leaves every listing
+        // unverified - say so rather than counting them as checked.
+        cgOnlyStaleWarning = `Could not verify (${err.message}), shown unverified`;
+        return;
+      }
       cgOnlyStale = results.filter((r) => !r.valid).map((r) => r.s);
       cgOnlyGenuine = results.filter((r) => r.valid).map((r) => r.s);
     }
   }
 
   if (venueId.startsWith("cineworld.co.uk") && cgOnlyGenuine.length > 0) {
+    // One schedule fetch covers every listing at the venue, so no cap.
     await verifyListings(
-      verifyCineworldListing,
-      CW_VERIFY_CAP,
+      createCineworldVerifier(venueId),
+      Infinity,
       "Stale Cineworld listings",
     );
   } else if (
@@ -918,6 +957,8 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
     totalCg: cgFlat.length,
     totalOurs: ourFlat.length,
     matchedCount: matchedPerfs.length,
+    movedCount: movedPerfs.length,
+    moved: movedPerfs,
     cgOnlyCount: cgOnlyGenuine.length,
     cgOnlyKnownCount: cgOnlyKnown.length,
     cgOnlyStaleCount: cgOnlyStale.length,
@@ -986,6 +1027,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
   let totalCgOnlyKnown = 0;
   let totalCgOnlyStale = 0;
   let totalOursOnly = 0;
+  let totalMoved = 0;
 
   for (const analysis of Object.values(venueAnalyses)) {
     totalMatched += analysis.matchedCount;
@@ -993,10 +1035,16 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
     totalCgOnlyKnown += analysis.cgOnlyKnownCount;
     totalCgOnlyStale += analysis.cgOnlyStaleCount;
     totalOursOnly += analysis.ourOnlyCount;
+    totalMoved += analysis.movedCount;
   }
 
   lines.push(`${c.bold}Screening Matching (across matched venues)${c.reset}`);
   lines.push(`  Screenings matched:       ${totalMatched}`);
+  if (totalMoved > 0) {
+    lines.push(
+      `  Moved (same link, new time): ${c.dim}${totalMoved}${c.reset}`,
+    );
+  }
   lines.push(
     `  CinemaGuide only:         ${totalCgOnly > 0 ? c.yellow : ""}${totalCgOnly}${c.reset}`,
   );
@@ -1057,7 +1105,11 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
     .filter((m) => {
       const a = venueAnalyses[m.venueId];
       return (
-        a && (a.cgOnlyCount > 0 || a.ourOnlyCount > 0 || a.cgOnlyKnownCount > 0)
+        a &&
+        (a.cgOnlyCount > 0 ||
+          a.ourOnlyCount > 0 ||
+          a.cgOnlyKnownCount > 0 ||
+          a.movedCount > 0)
       );
     })
     .sort((a, b) => {
@@ -1156,6 +1208,20 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
         }
       }
 
+      if (analysis.movedCount > 0) {
+        lines.push("");
+        lines.push(
+          `    ${c.dim}Moved — same booking link, different time (${analysis.movedCount}):${c.reset}`,
+        );
+        for (const { cg, ours } of analysis.moved) {
+          lines.push(
+            `      ${c.dim}${ours.showingTitle}: CG ${formatTime(bstCorrectedMs(cg.timeMs, m.venueId))} → ours ${formatTime(ours.time)}${c.reset}`,
+          );
+          if (ours.bookingUrl)
+            lines.push(`        ${c.dim}${ours.bookingUrl}${c.reset}`);
+        }
+      }
+
       if (analysis.cgOnlyKnownCount > 0) {
         lines.push("");
         lines.push(
@@ -1207,7 +1273,8 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
       a &&
       a.cgOnlyCount === 0 &&
       a.ourOnlyCount === 0 &&
-      a.cgOnlyKnownCount === 0
+      a.cgOnlyKnownCount === 0 &&
+      a.movedCount === 0
     );
   });
 

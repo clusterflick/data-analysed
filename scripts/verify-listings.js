@@ -2,30 +2,67 @@ const cheerio = require("cheerio");
 const { fromZonedTime } = require("date-fns-tz");
 const { fetchText } = require("scripts/common/utils");
 const { dailyCache } = require("scripts/common/cache");
+const { getCinema } = require("scripts/cinemas");
 const getPageWithPlaywright = require("./common/get-page-with-playwright");
 
 // ---------------------------------------------------------------------------
 // Cineworld listing verification
 // ---------------------------------------------------------------------------
 
-// Check if a Cineworld performance still exists via their API.
-// Returns true if valid, false if the listing has been removed.
-async function verifyCineworldListing(url) {
-  try {
-    const u = new URL(url);
-    const site = u.searchParams.get("site") || u.searchParams.get("sitecode");
-    const sessionId = u.searchParams.get("id");
-    if (!site || !sessionId) return true; // can't verify, assume valid
+// Cineworld booking links name the session in the path:
+// https://web.cineworld.co.uk/order/showtimes/103-121741/seats
+const CINEWORLD_SESSION_PATTERN = /\/order\/showtimes\/([^/?#]+)/;
 
-    const apiUrl = `https://experience.cineworld.co.uk/api/OrderMedia?theatreCode=${site}&sessionId=${sessionId}`;
-    const res = await fetch(apiUrl);
-    if (!res.ok) return false;
+const getCineworldSessionId = (url) =>
+  url.match(CINEWORLD_SESSION_PATTERN)?.[1] ?? null;
 
-    const data = await res.json();
-    return !!(data && !data.error);
-  } catch {
-    return true; // on network error, assume valid
-  }
+// Check Cineworld listings against the venue's live schedule. Returns a
+// verifier for one venue: true if the session is still on the schedule, false
+// if Cineworld has removed it.
+//
+// The schedule is fetched once, on first use, with the venue's own retrieve
+// from clusterflick/scripts - the call the pipeline makes, including its
+// escalation through Camoufox when Cineworld's bot challenge refuses a plain
+// fetch. One request per venue rather than one per listing, so a venue
+// reworking its schedule (Christmas week) can be checked in full.
+//
+// A schedule that can't be fetched throws rather than passing every listing
+// as valid: the caller reports the venue as unverified.
+function createCineworldVerifier(venueId) {
+  let sessionIds = null;
+  const loadSessionIds = async () => {
+    const { retrieve } = getCinema(venueId);
+    const { movieListPage } = await retrieve();
+    const ids = new Set();
+    for (const days of Object.values(movieListPage)) {
+      for (const showtimes of Object.values(days)) {
+        for (const showtime of showtimes) {
+          for (const { urls = [] } of showtime.data?.ticketing ?? []) {
+            for (const url of urls) {
+              const id = getCineworldSessionId(url);
+              if (id) ids.add(id);
+            }
+          }
+        }
+      }
+    }
+    if (ids.size === 0) {
+      throw new Error(`No sessions found in the live schedule for ${venueId}`);
+    }
+    return ids;
+  };
+
+  return async function verifyCineworldListing(url) {
+    const sessionId = getCineworldSessionId(url);
+    if (!sessionId) {
+      console.warn(
+        `  [Cineworld] Unrecognised booking link, not verified: ${url}`,
+      );
+      return true;
+    }
+    sessionIds ??= loadSessionIds();
+    return (await sessionIds).has(sessionId);
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +379,7 @@ async function verifyCastleCinemaListing(url) {
 // ---------------------------------------------------------------------------
 
 module.exports = {
-  verifyCineworldListing,
+  createCineworldVerifier,
   verifyNickelListing,
   verifyVueListing,
   verifyCurzonListing,
