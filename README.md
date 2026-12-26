@@ -348,6 +348,51 @@ otherwise produce false positives:
   dedicated matching tier that shifts CG's time back by 1 hour for BST-period
   Barbican events before checking URL + time.
 
+### Showtimes API Comparison
+
+Compares a week of our listings with the
+[Showtimes API](https://showtimes-api.com/uk/archive?country=gb) archive, for
+the things the two comparisons above don't look at: format tags, sold-out
+showings and cinemas we don't have.
+
+```bash
+npm run download:showtimes-api   # the last seven days, or up to a given date:
+npm run download:showtimes-api -- 2026-12-20
+npm run compare:showtimes-api
+```
+
+The archive is one file a day of showings that have already started, written the
+morning after. Each day is compared with the first release we published on it,
+found through our own [release log](#release-log), and only on showings that
+started after that release. Everything it reads is public, so it needs no token.
+
+The comparison:
+
+1. **Matches venues** by location (within 300m) and then by which of ours shares
+   the most showings, so it doesn't depend on names. Only venues whose
+   `programming` is `cinema` are considered.
+2. **Matches showings** on start time and TMDB id.
+3. **Reports**, and fails on:
+   - **Cinemas we don't have**: a London cinema sharing no showing with any
+     cinema of ours nearby.
+   - **Formats we never agree on**: a film at a venue where at least three
+     showings disagree about a format and none agree. This is what a tag read
+     from the wrong place looks like - in December 2026 one line of a film's
+     blurb had "Dune: Part Three" tagged 70mm at every Picturehouse.
+   - **Venues we never show as sold out**: at least three showings they had seen
+     sold out before we published, and none of ours marked so all week.
+4. **Lists showings they had and we didn't**, for context only. CinemaGuide
+   covers missing showings, and before they've happened.
+
+A single disagreement never fails it, because the two sources visit a venue at
+different times. A format we have right and the archive never carries goes in
+`KNOWN_GAPS` in `scripts/compare-showtimes-api.js`, with the reason.
+
+The `Compare Showtimes API` workflow runs it every Monday and keeps the JSON
+report as an artifact for 14 days. The archive is licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): credit Showtimes API
+and link to showtimes-api.com if anything made with it is published.
+
 ### LLM Usage Log
 
 ```bash

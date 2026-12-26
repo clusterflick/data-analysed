@@ -1,0 +1,42 @@
+# Compares the last week of our listings with the Showtimes API archive (see
+# scripts/compare-showtimes-api.js). A red run has found a cinema we don't have,
+# or a format or sold-out tag we get wrong all week.
+#
+# Weekly rather than after each transform, like the other comparisons: the
+# archive only holds past days, so running it several times a day would repeat
+# the same answer.
+#
+# 10:47 UTC because each day's file appears the morning after, by about 06:30 UK
+# time, and a late one fails the download.
+on:
+  schedule:
+    - cron: "47 10 * * 1"
+  workflow_dispatch:
+
+name: Compare Showtimes API
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare Showtimes API
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Europe/London
+    steps:
+      - uses: clusterflick/.github/setup@main
+
+      - name: Download archive and releases
+        run: npm run download:showtimes-api
+
+      - name: Compare with the archive
+        run: npm run compare:showtimes-api
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: showtimes-api-comparison
+          path: output/
+          retention-days: 14
