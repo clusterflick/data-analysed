@@ -888,7 +888,9 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
   );
 
   // For certain venues, verify CG-only listings against the venue's own API to
-  // filter out stale entries that CG still shows but the venue has removed.
+  // filter out stale entries that CG still shows but the venue has removed. One
+  // that couldn't be checked stays with the missing screenings, so a site that
+  // blocks us can't hide a real gap, but is labelled as unchecked in the report.
   let cgOnlyStale = [];
   let cgOnlyStaleWarning = null;
   let cgOnlyStaleLabel = "Stale listings";
@@ -896,18 +898,20 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
   async function verifyListings(verifyFn, cap, label, concurrency = cap) {
     cgOnlyStaleLabel = label;
     if (cgOnlyGenuine.length > cap) {
+      for (const s of cgOnlyGenuine) s.isUnchecked = true;
       cgOnlyStaleWarning = `Too many to verify (${cgOnlyGenuine.length} > cap ${cap}), shown unverified`;
     } else {
       const results = await mapWithLimit(
         cgOnlyGenuine,
         concurrency,
         async (s) => {
-          const valid = s.link ? await verifyFn(s.link, s) : true;
+          const valid = s.link ? await verifyFn(s.link, s) : null;
+          s.isUnchecked = valid === null;
           return { s, valid };
         },
       );
-      cgOnlyStale = results.filter((r) => !r.valid).map((r) => r.s);
-      cgOnlyGenuine = results.filter((r) => r.valid).map((r) => r.s);
+      cgOnlyStale = results.filter((r) => r.valid === false).map((r) => r.s);
+      cgOnlyGenuine = results.filter((r) => r.valid !== false).map((r) => r.s);
     }
   }
 
@@ -1008,6 +1012,7 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
         Math.abs(cg.timeMs - ours.time) > TIME_TOLERANCE_MS,
     ).length,
     cgOnlyCount: cgOnlyGenuine.length,
+    uncheckedCount: cgOnlyGenuine.filter((s) => s.isUnchecked).length,
     cgOnlyKnownCount: cgOnlyKnown.length,
     cgOnlyStaleCount: cgOnlyStale.length,
     cgOnlyStaleWarning,
@@ -1123,6 +1128,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
   let totalOursOnly = 0;
   let totalFindings = 0;
   let totalRetimed = 0;
+  let totalUnchecked = 0;
 
   for (const analysis of Object.values(venueAnalyses)) {
     totalMatched += analysis.matchedCount;
@@ -1132,6 +1138,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
     totalOursOnly += analysis.ourOnlyCount;
     totalFindings += analysis.findingCount;
     totalRetimed += analysis.retimedCount;
+    totalUnchecked += analysis.uncheckedCount;
   }
 
   lines.push(`${c.bold}Screening Matching (across matched venues)${c.reset}`);
@@ -1139,6 +1146,11 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
   lines.push(
     `  CinemaGuide only:         ${totalCgOnly > 0 ? c.yellow : ""}${totalCgOnly}${c.reset}`,
   );
+  if (totalUnchecked > 0) {
+    lines.push(
+      `    couldn't check:         ${c.yellow}${totalUnchecked}${c.reset} ${c.dim}(may have been removed by the venue)${c.reset}`,
+    );
+  }
   if (previous) {
     lines.push(
       `    missing last run too:   ${totalFindings > 0 ? c.red : ""}${totalFindings}${c.reset} ${c.dim}(previous release: ${previous.release ?? "none found"})${c.reset}`,
@@ -1204,13 +1216,16 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
     lines.push("");
   }
 
-  // Venues with differences (genuine or known)
+  // Venues with differences (genuine, known or stale)
+  const hasDifferences = (a) =>
+    a.cgOnlyCount > 0 ||
+    a.ourOnlyCount > 0 ||
+    a.cgOnlyKnownCount > 0 ||
+    a.cgOnlyStaleCount > 0;
   const venuesWithDiffs = matched
     .filter((m) => {
       const a = venueAnalyses[m.venueId];
-      return (
-        a && (a.cgOnlyCount > 0 || a.ourOnlyCount > 0 || a.cgOnlyKnownCount > 0)
-      );
+      return a && hasDifferences(a);
     })
     .sort((a, b) => {
       const aa = venueAnalyses[a.venueId];
@@ -1250,8 +1265,12 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
           `    ${c.red}CinemaGuide only (${analysis.cgOnlyCount}) — in their data, not ours:${c.reset}`,
         );
         for (const s of analysis.cgOnly.slice(0, 15)) {
+          const labels = [
+            !s.isFinding && "first seen this run",
+            s.isUnchecked && "couldn't check",
+          ].filter(Boolean);
           lines.push(
-            `      ${s.filmTitle} @ ${formatTime(bstCorrectedMs(s.timeMs, m.venueId))}${s.isFinding ? "" : ` ${c.dim}(first seen this run)${c.reset}`}`,
+            `      ${s.filmTitle} @ ${formatTime(bstCorrectedMs(s.timeMs, m.venueId))}${labels.length > 0 ? ` ${c.dim}(${labels.join(", ")})${c.reset}` : ""}`,
           );
           if (s.link) lines.push(`        ${c.dim}${s.link}${c.reset}`);
         }
@@ -1355,12 +1374,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
   // Venues with no differences
   const venuesAllGood = matched.filter((m) => {
     const a = venueAnalyses[m.venueId];
-    return (
-      a &&
-      a.cgOnlyCount === 0 &&
-      a.ourOnlyCount === 0 &&
-      a.cgOnlyKnownCount === 0
-    );
+    return a && !hasDifferences(a);
   });
 
   if (venuesAllGood.length > 0) {

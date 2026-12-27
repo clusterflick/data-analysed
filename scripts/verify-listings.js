@@ -8,6 +8,11 @@ const {
 const { getAttributesFor } = require("./utils");
 const getPageWithPlaywright = require("./common/get-page-with-playwright");
 
+// Each check returns true if the venue still has the listing, false if the venue
+// has removed it, and null if it couldn't be checked: the site was down or
+// refused us, or the link carries no ID to look up. Only false means the listing
+// is stale. A null must never be read as either answer.
+
 // ---------------------------------------------------------------------------
 // Cineworld listing verification
 // ---------------------------------------------------------------------------
@@ -88,16 +93,14 @@ function getCineworldSessions(venueId) {
 }
 
 // Check if a Cineworld performance is still in the venue's live schedule.
-// Returns true if valid, false if the listing has been removed. If the schedule
-// can't be read the listing is assumed valid, with a warning.
 async function verifyCineworldListing(url, venueId) {
   try {
     const sessionId = getCineworldSessionId(url);
-    if (!sessionId) return true; // can't extract ID, assume valid
+    if (!sessionId) return null; // can't extract ID
     return (await getCineworldSessions(venueId)).has(sessionId);
   } catch (err) {
     console.warn(`  [Cineworld] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -106,22 +109,22 @@ async function verifyCineworldListing(url, venueId) {
 // ---------------------------------------------------------------------------
 
 // Check if a Nickel screening still exists via their API.
-// Returns true if valid, false if the listing has been removed (404 / error body).
+// A removed one is a 404 or an error body.
 async function verifyNickelListing(url) {
   try {
     const u = new URL(url);
     const m = u.pathname.match(/\/screening\/(\d+)/);
-    if (!m) return true; // can't extract ID, assume valid
+    if (!m) return null; // can't extract ID
     const id = m[1];
 
     const res = await fetch(`https://thenickel.co.uk/api/screenings/${id}`);
     if (res.status === 404) return false;
-    if (!res.ok) return true; // other errors: assume valid
+    if (!res.ok) return null;
 
     const data = await res.json();
     return !(data && data.error);
   } catch {
-    return true; // on network error, assume valid
+    return null;
   }
 }
 
@@ -130,15 +133,12 @@ async function verifyNickelListing(url) {
 // ---------------------------------------------------------------------------
 
 // Check if a Vue showing still exists via their API.
-// Returns true if valid, false if the listing has been removed.
-// Logs a warning if the request fails for an unexpected reason (e.g. blocked by
-// Cloudflare) so those aren't silently counted as stale.
 async function verifyVueListing(url) {
   try {
     const cleaned = url.replace(/([^:])\/\/+/g, "$1/");
     const u = new URL(cleaned);
     const m = u.pathname.match(/\/book-tickets\/summary\/(\d+)\/[^/]+\/(\d+)/);
-    if (!m) return true; // can't extract IDs, assume valid
+    if (!m) return null; // can't extract IDs
     const [, cinemaId, showingId] = m;
 
     const apiUrl = `https://www.myvue.com/api/microservice/showings/cinemas/${cinemaId}/showings/${showingId}`;
@@ -163,14 +163,16 @@ async function verifyVueListing(url) {
         result.data?.innerErrorMessage || result.data?.errorMessage || "";
       if (msg.toLowerCase().includes("is not found")) return false;
       console.warn(`  [Vue] Unexpected 400 for ${url}: ${msg}`);
+      return null;
     } else if (result.status !== 200) {
       console.warn(`  [Vue] Unexpected ${result.status} for ${url}`);
+      return null;
     }
 
     return true;
   } catch (err) {
     console.warn(`  [Vue] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -180,29 +182,34 @@ async function verifyVueListing(url) {
 
 // Navigate to pageUrl in Playwright (establishing session/auth), then call the
 // ocapi showtimes endpoint from within the browser context.
-// Returns false if the showtime has been removed (404), true otherwise.
+// Returns false if the showtime has been removed (404) and true if it's there.
+// Anything else throws, which also keeps a refusal out of the day's cache.
 async function verifyVistaListing(pageUrl, apiUrl, label) {
   const result = await getPageWithPlaywright(
     pageUrl,
     `${label}-verify-${apiUrl.split("/").pop()}`,
     async (page) => {
       await page.waitForLoadState();
-      return page.evaluate(async (apiUrl) => {
+      const result = await page.evaluate(async (apiUrl) => {
         const authToken = window.initialData?.api?.authToken || null;
         const headers = { Accept: "application/json" };
         if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
         const res = await fetch(apiUrl, { headers });
-        return { status: res.status, hasAuth: !!authToken };
+        const isChallenge = [document.title, await res.text()].some((text) =>
+          text.includes("Just a moment..."),
+        );
+        return { status: res.status, hasAuth: !!authToken, isChallenge };
       }, apiUrl);
+      if (result.status === 200 || result.status === 404) return result;
+      if (result.isChallenge) {
+        return new Error(`Blocked by Cloudflare (${result.status})`);
+      }
+      return new Error(
+        `Unexpected ${result.status}${result.hasAuth ? "" : " (no auth token)"}`,
+      );
     },
   );
-  if (result.status === 404) return false;
-  if (result.status !== 200) {
-    console.warn(
-      `  [${label}] Unexpected ${result.status} for ${pageUrl}${result.hasAuth ? "" : " (no auth token)"}`,
-    );
-  }
-  return true;
+  return result.status === 200;
 }
 
 // ---------------------------------------------------------------------------
@@ -214,13 +221,13 @@ async function verifyCurzonListing(url) {
   try {
     const u = new URL(url);
     const m = u.pathname.match(/\/ticketing\/seats\/([^/]+)/);
-    if (!m) return true; // can't extract ID, assume valid
+    if (!m) return null; // can't extract ID
     const showtimeId = m[1];
     const apiUrl = `https://vwc.curzon.com/WSVistaWebClient/ocapi/v1/showtimes/${showtimeId}`;
     return await verifyVistaListing(url, apiUrl, "Curzon");
   } catch (err) {
     console.warn(`  [Curzon] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -236,7 +243,7 @@ async function verifyOdeonListing(url) {
   try {
     const u = new URL(url);
     const showtimeId = u.searchParams.get("showtimeId");
-    if (!showtimeId) return true; // can't extract ID, assume valid
+    if (!showtimeId) return null; // can't extract ID
     const apiUrl = `https://vwc.odeon.co.uk/WSVistaWebClient/ocapi/v1/showtimes/${showtimeId}`;
     // The call from inside the page intermittently dies with "Failed to fetch",
     // and the same listing verifies fine when asked again.
@@ -250,7 +257,7 @@ async function verifyOdeonListing(url) {
     }
   } catch (err) {
     console.warn(`  [Odeon] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -268,7 +275,7 @@ async function verifyEverymanListing(url) {
     const cleaned = url.replace(/&[^?].*$/, "");
     const u = new URL(cleaned);
     const m = u.pathname.match(/\/launch\/ticketing\/([^/?]+)/);
-    if (!m) return true; // can't extract token, assume valid
+    if (!m) return null; // can't extract token
     const token = m[1];
 
     const apiUrl = `https://purchase.everymancinema.com/api/launch/ticketing/${token}`;
@@ -291,10 +298,10 @@ async function verifyEverymanListing(url) {
     if (result.status === 200) return true;
     if (result.status === 500) return false;
     console.warn(`  [Everyman] Unexpected ${result.status} for ${url}`);
-    return true;
+    return null;
   } catch (err) {
     console.warn(`  [Everyman] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -313,7 +320,7 @@ async function verifyPicturehousesListing(url, screening) {
   try {
     const u = new URL(url);
     const m = u.pathname.match(/\/movie-details\/(\d+)\/([^/]+)/);
-    if (!m) return true; // can't extract IDs, assume valid
+    if (!m) return null; // can't extract IDs
     const [, cinemaId, filmCode] = m;
 
     const res = await fetch(
@@ -324,10 +331,10 @@ async function verifyPicturehousesListing(url, screening) {
         body: `cinema_id=${cinemaId}`,
       },
     );
-    if (!res.ok) return true; // API error: assume valid
+    if (!res.ok) return null;
 
     const data = await res.json();
-    if (data.response !== "success") return true;
+    if (data.response !== "success") return null;
 
     const film = (data.movies || []).find(
       (movie) => movie.ScheduledFilmId === filmCode,
@@ -342,7 +349,7 @@ async function verifyPicturehousesListing(url, screening) {
     });
   } catch (err) {
     console.warn(`  [Picturehouses] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -355,11 +362,11 @@ async function verifyPicturehousesListing(url, screening) {
 async function verifyPrinceCharlesListing(url) {
   try {
     const res = await fetch(url);
-    if (!res.ok) return true; // unexpected error: assume valid
+    if (!res.ok) return null;
     const text = await res.text();
     return !text.includes("showtime is not available");
   } catch {
-    return true; // on network error, assume valid
+    return null;
   }
 }
 
@@ -398,7 +405,7 @@ async function verifyForestCinemaListing(url, screening) {
     return times.includes(expectedTime);
   } catch (err) {
     console.warn(`  [Forest Cinema] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 
@@ -411,7 +418,7 @@ async function verifyForestCinemaListing(url, screening) {
 async function verifyCastleCinemaListing(url) {
   try {
     const res = await fetch(url);
-    if (!res.ok) return true;
+    if (!res.ok) return null;
     const html = await res.text();
     const $ = cheerio.load(html);
     const errorText = $(".OLCT_errorBox").text().toLowerCase();
@@ -420,7 +427,7 @@ async function verifyCastleCinemaListing(url) {
     }
     return true;
   } catch {
-    return true;
+    return null;
   }
 }
 
@@ -437,7 +444,7 @@ let lexiHomePage = null;
 async function verifyLexiListing(url) {
   try {
     const m = url.match(/TcsPerformance_(\d+)/);
-    if (!m) return true; // can't extract ID, assume valid
+    if (!m) return null; // can't extract ID
     lexiHomePage ??= fetchText(
       "https://thelexicinema.co.uk/TheLexiCinema.dll/Home",
     );
@@ -451,7 +458,7 @@ async function verifyLexiListing(url) {
     return performanceIds.has(m[1]);
   } catch (err) {
     console.warn(`  [Lexi] Error verifying ${url}: ${err.message}`);
-    return true;
+    return null;
   }
 }
 

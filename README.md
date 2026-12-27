@@ -217,15 +217,6 @@ mismatches:
   even when AD isn't active for a specific showing. Performances where the only
   mismatch is missing `audioDescription` and the screen is listed as AD-capable
   in UKCA's own theater data are treated as info.
-- **Cineworld stale audio description**: UKCA sometimes retains
-  `AudioDescription` tags on Cineworld performances after Cineworld has removed
-  them (e.g. when a film moves to a different screen). The comparison verifies
-  AD-only mismatches against Cineworld's showtimes API — if Cineworld confirms
-  the performance does not have `audio-described`, the mismatch is treated as
-  stale UKCA data. Verification is capped at 25 per venue to avoid excessive API
-  calls; if exceeded, mismatches are kept unverified with a warning. If the API
-  is unreachable (e.g. Cloudflare blocking the runner IP), the mismatches are
-  also kept with a warning.
 - **Cineworld stale listings**: UKCA-only accessible performances for Cineworld
   are looked up in the venue's live schedule to check if the session still
   exists. Stale listings (removed from Cineworld but still in UKCA) are filtered
@@ -334,7 +325,10 @@ otherwise produce false positives:
   verified against the venue's own API to check whether they've been removed.
   Stale listings (removed from the venue but still in CG) are reported as
   informational rather than failures. Verification is capped at 25 per venue; if
-  exceeded, entries are kept unverified with a warning.
+  exceeded, entries are kept unverified with a warning. A listing that can't be
+  checked (the site is down or refuses us, or the cap is exceeded) is labelled
+  "couldn't check" and still counts as missing, so a blocked check can't hide a
+  real gap.
   - **Cineworld**: looked up by session ID in the venue's live schedule
     (`cineworld.co.uk/api/gatsby-source-boxofficeapi/schedule`, the one the
     retrieve reads), through Camoufox when a plain request is refused
