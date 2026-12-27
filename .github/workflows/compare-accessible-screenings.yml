@@ -9,11 +9,15 @@ permissions:
   contents: read
 
 jobs:
-  compare:
-    name: Compare Accessible Screenings
-    runs-on: self-hosted
-    env:
-      TZ: Europe/London
+  # The release is ~550 files, and from the self-hosted runners' shared
+  # connection one of them often enough failed every retry to take the run down.
+  # A GitHub-hosted runner downloads it reliably and hands it over as one file.
+  prepare:
+    name: Download Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      should_run: ${{ steps.freshness.outputs.should_run }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -21,7 +25,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
-      - uses: clusterflick/.github/setup-cache-paths@main
 
       # Skip if there's nothing new: if the latest data-retrieved release is
       # more than an hour old there's no fresh data to compare against. A manual
@@ -39,9 +42,8 @@ jobs:
             node scripts/check-release-freshness.js >> "$GITHUB_OUTPUT"
           fi
 
-      - if: steps.freshness.outputs.should_run == 'true'
-        run: npm install
-      - if: steps.freshness.outputs.should_run == 'true'
+      - name: Download release
+        if: steps.freshness.outputs.should_run == 'true'
         uses: clusterflick/release-downloader@v4
         with:
           token: ${{ secrets.PAT }}
@@ -50,25 +52,54 @@ jobs:
           fileName: "*"
           out-file-path: "transformed-data"
 
-      - name: Download UKCA data
+      - name: Upload for the comparison
         if: steps.freshness.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: comparison-inputs
+          path: transformed-data/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  compare:
+    name: Compare Accessible Screenings
+    needs: prepare
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: self-hosted
+    env:
+      TZ: Europe/London
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: clusterflick/.github/setup-cache-paths@main
+      - run: npm install
+      - uses: actions/download-artifact@v8
+        with:
+          name: comparison-inputs
+          path: transformed-data
+
+      - name: Download UKCA data
         run: npm run download:accessible-screenings
 
       - name: Compare accessible screenings
-        if: steps.freshness.outputs.should_run == 'true'
         run: npm run compare:accessible-screenings -- accessible-screenings-data/ukca-data.json transformed-data
 
-      # Publish the badge even when the comparison found mismatches (exit 1), but
-      # not when the run was skipped as stale (which leaves the previous badge).
+      # Publish the badge even when the comparison found mismatches (exit 1).
+      # A run skipped as stale never gets here, which leaves the previous badge.
       - name: Publish badge
-        if: always() && steps.freshness.outputs.should_run == 'true'
+        if: always()
         env:
           GIST_ID: 8d80a800fce80abc822d054b9e91ba0c
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
         run: node scripts/publish-badge.js compare-accessible-screenings.json
 
       - uses: actions/upload-artifact@v7
-        if: always() && steps.freshness.outputs.should_run == 'true'
+        if: always()
         with:
           name: accessible-screenings-report
           path: output/

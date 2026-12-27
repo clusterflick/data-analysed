@@ -15,6 +15,7 @@ const {
   verifyPrinceCharlesListing,
   verifyForestCinemaListing,
   verifyCastleCinemaListing,
+  verifyLexiListing,
 } = require("./verify-listings");
 
 const CW_VERIFY_CAP = 25;
@@ -27,6 +28,11 @@ const PICTUREHOUSES_VERIFY_CAP = 25;
 const PCC_VERIFY_CAP = 25;
 const FOREST_VERIFY_CAP = 25;
 const CASTLE_VERIFY_CAP = 25;
+const LEXI_VERIFY_CAP = 25;
+
+// Each Odeon check opens a browser of its own, and a dozen at once is when its
+// API calls start failing.
+const ODEON_VERIFY_CONCURRENCY = 3;
 
 const TIME_TOLERANCE_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -231,6 +237,14 @@ function extractPerfId(url) {
     // not a valid URL
   }
   return null;
+}
+
+// Vue showing ID, unique within a cinema: /book-tickets/summary/{cinema}/{film}/{showing}
+function extractVueShowingKey(url) {
+  const m = normalizeUrl(url).match(
+    /myvue\.com\/book-tickets\/summary\/(\d+)\/[^/]+\/(\d+)/,
+  );
+  return m ? `${m[1]}/${m[2]}` : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +664,28 @@ function matchScreenings(cgFlat, ourFlat, venueId = "") {
     matchedPerfs,
   );
 
+  // Vue: showing ID match, whatever the time. Vue retimes showings and keeps
+  // their IDs, and CG can hold on to the old time for days.
+  if (venueId.startsWith("myvue.com")) {
+    const ourIdxByKey = new Map();
+    ourFlat.forEach((o, oi) => {
+      const key = o.bookingUrl ? extractVueShowingKey(o.bookingUrl) : null;
+      if (key && !usedOurIdx.has(oi)) ourIdxByKey.set(key, oi);
+    });
+    cgFlat.forEach((cg, ci) => {
+      if (usedCgIdx.has(ci) || !cg.link) return;
+      const oi = ourIdxByKey.get(extractVueShowingKey(cg.link));
+      if (oi === undefined || usedOurIdx.has(oi)) return;
+      usedCgIdx.add(ci);
+      usedOurIdx.add(oi);
+      matchedPerfs.push({
+        cg,
+        ours: ourFlat[oi],
+        matchMethod: "vueShowingId",
+      });
+    });
+  }
+
   // Secondary: perf ID match
   for (let ci = 0; ci < cgFlat.length; ci++) {
     if (usedCgIdx.has(ci) || !cgPerfIds[ci]) continue;
@@ -683,6 +719,29 @@ function matchScreenings(cgFlat, ourFlat, venueId = "") {
     "showingUrl",
     matchedPerfs,
   );
+
+  // Close-Up: CG lists a season ("The Koker Trilogy") under the season's page as
+  // well as each of its films, so a screening can appear twice. We only list the
+  // film, on a page beneath the season's. Ours may already be matched to CG's
+  // entry for the film, so that doesn't rule it out here.
+  if (venueId === "closeupfilmcentre.com") {
+    for (let ci = 0; ci < cgFlat.length; ci++) {
+      if (usedCgIdx.has(ci) || !cgNormUrls[ci]) continue;
+      const oi = ourFlat.findIndex(
+        (o, i) =>
+          ourShowingNormUrls[i]?.startsWith(`${cgNormUrls[ci]}/`) &&
+          Math.abs(cgFlat[ci].timeMs - o.time) <= TIME_TOLERANCE_MS,
+      );
+      if (oi === -1) continue;
+      usedCgIdx.add(ci);
+      usedOurIdx.add(oi);
+      matchedPerfs.push({
+        cg: cgFlat[ci],
+        ours: ourFlat[oi],
+        matchMethod: "seasonUrl",
+      });
+    }
+  }
 
   // Quinary: URL slug vs title tokens + time match
   // For venues like BFI where CG uses clean slug URLs (no query params) and the
@@ -787,6 +846,22 @@ function matchScreenings(cgFlat, ourFlat, venueId = "") {
 // Per-venue analysis
 // ---------------------------------------------------------------------------
 
+// `Promise.all` over `items`, with at most `limit` in flight.
+async function mapWithLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+  return results;
+}
+
 async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
   const nowMs = now.getTime();
   // Apply the BST correction before the past cutoff: CG's raw time for BST-offset
@@ -813,30 +888,36 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
   );
 
   // For certain venues, verify CG-only listings against the venue's own API to
-  // filter out stale entries that CG still shows but the venue has removed.
+  // filter out stale entries that CG still shows but the venue has removed. One
+  // that couldn't be checked stays with the missing screenings, so a site that
+  // blocks us can't hide a real gap, but is labelled as unchecked in the report.
   let cgOnlyStale = [];
   let cgOnlyStaleWarning = null;
   let cgOnlyStaleLabel = "Stale listings";
 
-  async function verifyListings(verifyFn, cap, label) {
+  async function verifyListings(verifyFn, cap, label, concurrency = cap) {
     cgOnlyStaleLabel = label;
     if (cgOnlyGenuine.length > cap) {
+      for (const s of cgOnlyGenuine) s.isUnchecked = true;
       cgOnlyStaleWarning = `Too many to verify (${cgOnlyGenuine.length} > cap ${cap}), shown unverified`;
     } else {
-      const results = await Promise.all(
-        cgOnlyGenuine.map(async (s) => {
-          const valid = s.link ? await verifyFn(s.link, s) : true;
+      const results = await mapWithLimit(
+        cgOnlyGenuine,
+        concurrency,
+        async (s) => {
+          const valid = s.link ? await verifyFn(s.link, s) : null;
+          s.isUnchecked = valid === null;
           return { s, valid };
-        }),
+        },
       );
-      cgOnlyStale = results.filter((r) => !r.valid).map((r) => r.s);
-      cgOnlyGenuine = results.filter((r) => r.valid).map((r) => r.s);
+      cgOnlyStale = results.filter((r) => r.valid === false).map((r) => r.s);
+      cgOnlyGenuine = results.filter((r) => r.valid !== false).map((r) => r.s);
     }
   }
 
   if (venueId.startsWith("cineworld.co.uk") && cgOnlyGenuine.length > 0) {
     await verifyListings(
-      verifyCineworldListing,
+      (url) => verifyCineworldListing(url, venueId),
       CW_VERIFY_CAP,
       "Stale Cineworld listings",
     );
@@ -911,6 +992,13 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
       verifyOdeonListing,
       ODEON_VERIFY_CAP,
       "Stale Odeon listings",
+      ODEON_VERIFY_CONCURRENCY,
+    );
+  } else if (venueId === "thelexicinema.co.uk" && cgOnlyGenuine.length > 0) {
+    await verifyListings(
+      verifyLexiListing,
+      LEXI_VERIFY_CAP,
+      "Stale Lexi listings",
     );
   }
 
@@ -918,7 +1006,13 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
     totalCg: cgFlat.length,
     totalOurs: ourFlat.length,
     matchedCount: matchedPerfs.length,
+    retimedCount: matchedPerfs.filter(
+      ({ cg, ours, matchMethod }) =>
+        matchMethod === "vueShowingId" &&
+        Math.abs(cg.timeMs - ours.time) > TIME_TOLERANCE_MS,
+    ).length,
     cgOnlyCount: cgOnlyGenuine.length,
+    uncheckedCount: cgOnlyGenuine.filter((s) => s.isUnchecked).length,
     cgOnlyKnownCount: cgOnlyKnown.length,
     cgOnlyStaleCount: cgOnlyStale.length,
     cgOnlyStaleWarning,
@@ -929,6 +1023,52 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
     cgOnlyStale,
     ourOnly,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Previous run
+// ---------------------------------------------------------------------------
+//
+// CinemaGuide is downloaded hours after our own retrieve, so a screening a venue
+// has just added looks missing until our next one. Only a screening that was
+// also missing in the previous run, against an earlier release, is a finding.
+
+const MISSING_FILENAME = "cinemaguide-missing.json";
+
+const missingKey = (venueId, s) =>
+  `${venueId}|${s.link || s.filmTitle}|${s.timeMs}`;
+
+// Returns the previous run's { release, missing }, or null when no file was
+// asked for (a local run), in which case every missing screening counts.
+// `release` is null when there was no previous run to compare with.
+function loadPreviousMissing(filePath) {
+  if (!filePath) return null;
+  const { release, missing } = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (!Array.isArray(missing)) {
+    throw new Error(`No "missing" list in ${filePath}`);
+  }
+  return { release, missing: new Set(missing) };
+}
+
+function markRepeatMissing(venueAnalyses, previous) {
+  for (const [venueId, analysis] of Object.entries(venueAnalyses)) {
+    for (const s of analysis.cgOnly) {
+      s.isFinding = !previous || previous.missing.has(missingKey(venueId, s));
+    }
+    analysis.findingCount = analysis.cgOnly.filter((s) => s.isFinding).length;
+  }
+}
+
+function writeMissing(venueAnalyses, release) {
+  const missing = Object.entries(venueAnalyses).flatMap(([venueId, analysis]) =>
+    analysis.cgOnly.map((s) => missingKey(venueId, s)),
+  );
+  const outputDir = path.join(__dirname, "..", "output");
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(outputDir, MISSING_FILENAME),
+    JSON.stringify({ release, missing }, null, 2),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -957,7 +1097,7 @@ function formatTime(ms) {
   return `${days[d.getDay()]} ${d.getDate()} ${months[d.getMonth()]} ${h}:${m}`;
 }
 
-function formatReport(venueMatchResult, venueAnalyses, cgData) {
+function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
   const lines = [];
   const { matched, unmatchedCg, unmatchedOurs } = venueMatchResult;
   const totalCgVenues = matched.length + unmatchedCg.length;
@@ -986,6 +1126,9 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
   let totalCgOnlyKnown = 0;
   let totalCgOnlyStale = 0;
   let totalOursOnly = 0;
+  let totalFindings = 0;
+  let totalRetimed = 0;
+  let totalUnchecked = 0;
 
   for (const analysis of Object.values(venueAnalyses)) {
     totalMatched += analysis.matchedCount;
@@ -993,6 +1136,9 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
     totalCgOnlyKnown += analysis.cgOnlyKnownCount;
     totalCgOnlyStale += analysis.cgOnlyStaleCount;
     totalOursOnly += analysis.ourOnlyCount;
+    totalFindings += analysis.findingCount;
+    totalRetimed += analysis.retimedCount;
+    totalUnchecked += analysis.uncheckedCount;
   }
 
   lines.push(`${c.bold}Screening Matching (across matched venues)${c.reset}`);
@@ -1000,6 +1146,24 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
   lines.push(
     `  CinemaGuide only:         ${totalCgOnly > 0 ? c.yellow : ""}${totalCgOnly}${c.reset}`,
   );
+  if (totalUnchecked > 0) {
+    lines.push(
+      `    couldn't check:         ${c.yellow}${totalUnchecked}${c.reset} ${c.dim}(may have been removed by the venue)${c.reset}`,
+    );
+  }
+  if (previous) {
+    lines.push(
+      `    missing last run too:   ${totalFindings > 0 ? c.red : ""}${totalFindings}${c.reset} ${c.dim}(previous release: ${previous.release ?? "none found"})${c.reset}`,
+    );
+    lines.push(
+      `    first seen this run:    ${c.dim}${totalCgOnly - totalFindings}${c.reset}`,
+    );
+  }
+  if (totalRetimed > 0) {
+    lines.push(
+      `  Matched, CG time differs: ${c.dim}${totalRetimed} (Vue showing ID)${c.reset}`,
+    );
+  }
   if (totalCgOnlyKnown > 0) {
     lines.push(
       `  CG only (expected gaps):  ${c.dim}${totalCgOnlyKnown}${c.reset}`,
@@ -1052,13 +1216,16 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
     lines.push("");
   }
 
-  // Venues with differences (genuine or known)
+  // Venues with differences (genuine, known or stale)
+  const hasDifferences = (a) =>
+    a.cgOnlyCount > 0 ||
+    a.ourOnlyCount > 0 ||
+    a.cgOnlyKnownCount > 0 ||
+    a.cgOnlyStaleCount > 0;
   const venuesWithDiffs = matched
     .filter((m) => {
       const a = venueAnalyses[m.venueId];
-      return (
-        a && (a.cgOnlyCount > 0 || a.ourOnlyCount > 0 || a.cgOnlyKnownCount > 0)
-      );
+      return a && hasDifferences(a);
     })
     .sort((a, b) => {
       const aa = venueAnalyses[a.venueId];
@@ -1098,8 +1265,12 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
           `    ${c.red}CinemaGuide only (${analysis.cgOnlyCount}) — in their data, not ours:${c.reset}`,
         );
         for (const s of analysis.cgOnly.slice(0, 15)) {
+          const labels = [
+            !s.isFinding && "first seen this run",
+            s.isUnchecked && "couldn't check",
+          ].filter(Boolean);
           lines.push(
-            `      ${s.filmTitle} @ ${formatTime(bstCorrectedMs(s.timeMs, m.venueId))}`,
+            `      ${s.filmTitle} @ ${formatTime(bstCorrectedMs(s.timeMs, m.venueId))}${labels.length > 0 ? ` ${c.dim}(${labels.join(", ")})${c.reset}` : ""}`,
           );
           if (s.link) lines.push(`        ${c.dim}${s.link}${c.reset}`);
         }
@@ -1203,12 +1374,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
   // Venues with no differences
   const venuesAllGood = matched.filter((m) => {
     const a = venueAnalyses[m.venueId];
-    return (
-      a &&
-      a.cgOnlyCount === 0 &&
-      a.ourOnlyCount === 0 &&
-      a.cgOnlyKnownCount === 0
-    );
+    return a && !hasDifferences(a);
   });
 
   if (venuesAllGood.length > 0) {
@@ -1238,14 +1404,17 @@ function formatReport(venueMatchResult, venueAnalyses, cgData) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const [cgDataPath, transformedDir] = process.argv.slice(2);
+  const [cgDataPath, transformedDir, previousMissingPath] =
+    process.argv.slice(2);
 
   if (!cgDataPath || !transformedDir) {
     console.error(
-      "Usage: compare-cinemaguide-screenings.js <cinemaguide-data-path> <transformed-data-dir>",
+      "Usage: compare-cinemaguide-screenings.js <cinemaguide-data-path> <transformed-data-dir> [previous-missing-path]",
     );
     process.exit(1);
   }
+
+  const previous = loadPreviousMissing(previousMissingPath);
 
   console.log(`Loading CinemaGuide data from ${cgDataPath}...`);
   const cgData = loadCinemaguideData(cgDataPath);
@@ -1284,25 +1453,34 @@ async function main() {
   }
 
   console.log("");
-  const report = formatReport(venueMatchResult, venueAnalyses, cgData);
+  markRepeatMissing(venueAnalyses, previous);
+  const report = formatReport(
+    venueMatchResult,
+    venueAnalyses,
+    cgData,
+    previous,
+  );
   console.log(report);
 
+  writeMissing(venueAnalyses, process.env.RELEASE_TAG || null);
+
   // Findings (shared by the badge and the exit code so they can never disagree).
-  // A finding here is a screening CinemaGuide lists that we don't have.
-  const cgOnlyCounts = Object.values(venueAnalyses).map((a) => a.cgOnlyCount);
-  const totalCgOnly = cgOnlyCounts.reduce((n, c) => n + c, 0);
-  const venuesAffected = cgOnlyCounts.filter((c) => c > 0).length;
-  const maxPerVenue = cgOnlyCounts.reduce((m, c) => Math.max(m, c), 0);
+  // A finding here is a screening CinemaGuide lists that we don't have, two
+  // releases in a row when there is a previous run to compare with.
+  const findingCounts = Object.values(venueAnalyses).map((a) => a.findingCount);
+  const totalFindings = findingCounts.reduce((n, c) => n + c, 0);
+  const venuesAffected = findingCounts.filter((c) => c > 0).length;
+  const maxPerVenue = findingCounts.reduce((m, c) => Math.max(m, c), 0);
 
   writeBadge("compare-cinemaguide-screenings.json", {
     label: "Compare CinemaGuide Screenings",
-    total: totalCgOnly,
+    total: totalFindings,
     venuesAffected,
     maxPerVenue,
     unit: "missing screening",
   });
 
-  if (totalCgOnly > 0) {
+  if (totalFindings > 0) {
     process.exitCode = 1;
   }
 }

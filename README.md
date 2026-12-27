@@ -217,17 +217,8 @@ mismatches:
   even when AD isn't active for a specific showing. Performances where the only
   mismatch is missing `audioDescription` and the screen is listed as AD-capable
   in UKCA's own theater data are treated as info.
-- **Cineworld stale audio description**: UKCA sometimes retains
-  `AudioDescription` tags on Cineworld performances after Cineworld has removed
-  them (e.g. when a film moves to a different screen). The comparison verifies
-  AD-only mismatches against Cineworld's showtimes API — if Cineworld confirms
-  the performance does not have `audio-described`, the mismatch is treated as
-  stale UKCA data. Verification is capped at 25 per venue to avoid excessive API
-  calls; if exceeded, mismatches are kept unverified with a warning. If the API
-  is unreachable (e.g. Cloudflare blocking the runner IP), the mismatches are
-  also kept with a warning.
 - **Cineworld stale listings**: UKCA-only accessible performances for Cineworld
-  are verified against Cineworld's order API to check if the session still
+  are looked up in the venue's live schedule to check if the session still
   exists. Stale listings (removed from Cineworld but still in UKCA) are filtered
   out and reported as info.
 - **Vue 10am baby-friendly vs autism-friendly**: Vue's 10am "Mini Mornings"
@@ -235,6 +226,10 @@ mismatches:
   (mapping to `relaxed`). The comparison detects Vue 10am showings where the
   only relevant mismatch is `AutismFriendly → relaxed` and rolls them up as
   info.
+- **ActOne subtitled vs captioned**: UKCA tags the performances ActOne marks
+  `SB` (subtitled) as `ClosedCaption`, and gives the ones it marks `CC`
+  (captions) no caption tag. We read ActOne's own codes, so a missing
+  `hardOfHearing` on a performance we have as `subtitled` is rolled up as info.
 - **Extra tags we have that UKCA lacks**: Where our data has accessibility flags
   that UKCA doesn't track (e.g. `babyFriendly`), these are separated from real
   mismatches since they represent us being more detailed, not a gap.
@@ -273,22 +268,36 @@ The comparison:
    - One hard-coded alias handles "Electric Cinema Notting Hill" →
      `electriccinema.co.uk-portobello`, where CinemaGuide uses the neighbourhood
      name and we use the street name.
-2. **Matches screenings** in six tiers (each only runs on unmatched entries):
+2. **Matches screenings** in eight tiers (each only runs on unmatched entries):
    1. Normalised booking URL exact match
-   2. Performance ID extracted from URL query parameters (`id`, `perfcode`,
+   2. Vue showing ID, whatever the time — Vue only. Vue retimes showings and
+      keeps their IDs, and CinemaGuide can hold on to the old time for days. The
+      report counts these as "Matched, CG time differs"
+   3. Performance ID extracted from URL query parameters (`id`, `perfcode`,
       `showtimeId`, `eid`)
-   3. Normalised showing URL + time within 15 minutes (for venues like Barbican
+   4. Normalised showing URL + time within 15 minutes (for venues like Barbican
       where CinemaGuide links to the event page rather than a booking system)
-   4. Normalised showing URL + BST-adjusted time within 15 minutes — Barbican
+   5. Normalised showing URL + BST-adjusted time within 15 minutes — Barbican
       only (see carve-outs below)
-   5. URL slug tokens vs title tokens, Jaccard ≥ 0.5 + time within 15 minutes
+   6. Our showing URL beneath CinemaGuide's link + time within 15 minutes —
+      Close-Up only, where CinemaGuide lists a season under the season's page as
+      well as listing each of its films, and we list only the films
+   7. URL slug tokens vs title tokens, Jaccard ≥ 0.5 + time within 15 minutes
       (for venues like BFI where CinemaGuide uses clean slug URLs whose words
       match our title words reordered)
-   6. Title similarity, Jaccard ≥ 0.3 + time within 15 minutes (last resort;
+   8. Title similarity, Jaccard ≥ 0.3 + time within 15 minutes (last resort;
       prevented from cross-matching entries with conflicting explicit perf IDs)
 3. **Reports** per-venue differences: screenings in CinemaGuide only (possible
    gaps in our data) and screenings in our data only (events CinemaGuide doesn't
    cover, not treated as failures).
+
+In the workflow it fails only on a screening that was also missing the last time
+it ran against an earlier release. CinemaGuide is downloaded hours after our own
+retrieve, so a screening a venue has just added looks missing until our next
+one. Each run uploads what it found missing as the `cinemaguide-missing`
+artifact, which `scripts/fetch-previous-missing.sh` reads back for the next.
+Screenings missing for the first time are still listed, marked "first seen this
+run". Run locally without that file, every missing screening counts.
 
 Each matched venue in the output shows the match method (`url overlap: X%`,
 `name-only`, or `hard-coded alias`) so low-confidence matches can be spotted at
@@ -316,8 +325,14 @@ otherwise produce false positives:
   verified against the venue's own API to check whether they've been removed.
   Stale listings (removed from the venue but still in CG) are reported as
   informational rather than failures. Verification is capped at 25 per venue; if
-  exceeded, entries are kept unverified with a warning.
-  - **Cineworld**: verified via `experience.cineworld.co.uk/api/OrderMedia`
+  exceeded, entries are kept unverified with a warning. A listing that can't be
+  checked (the site is down or refuses us, or the cap is exceeded) is labelled
+  "couldn't check" and still counts as missing, so a blocked check can't hide a
+  real gap.
+  - **Cineworld**: looked up by session ID in the venue's live schedule
+    (`cineworld.co.uk/api/gatsby-source-boxofficeapi/schedule`, the one the
+    retrieve reads), through Camoufox when a plain request is refused
+  - **The Lexi**: looked up by performance ID in the programme on its home page
   - **The Nickel**: verified via `thenickel.co.uk/api/screenings/{id}`
   - **Vue**: verified via
     `myvue.com/api/microservice/showings/cinemas/{id}/showings/{showingId}`
@@ -338,7 +353,7 @@ otherwise produce false positives:
     (404 = stale).
   - **Odeon**: verified via
     `vwc.odeon.co.uk/WSVistaWebClient/ocapi/v1/showtimes/{id}` using Playwright
-    (404 = stale).
+    (404 = stale), three at a time and retried when the call fails.
 - **Barbican BST time offset**: Barbican's website has incorrect `datetime`
   attributes during British Summer Time — they write the local time as if it
   were UTC (e.g. `18:30:00Z` for an event that is actually 18:30 BST = 17:30
