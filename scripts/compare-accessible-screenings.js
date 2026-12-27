@@ -7,6 +7,7 @@ const normalizeTitle = require("scripts/common/normalize-title");
 const MANUAL_EXCLUSIONS = require("./accessibility-exclusions");
 const { isKnownMismatch } = require("./common/known-mismatches");
 const { writeBadge } = require("./common/badge");
+const { verifyCineworldListing } = require("./verify-listings");
 
 const TIME_TOLERANCE_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -847,27 +848,6 @@ function analyzeVenue(ukcaShowtimeData, ourShowings, now) {
 // Cineworld listing verification
 // ---------------------------------------------------------------------------
 
-// Check if a Cineworld performance still exists via their API.
-// Returns true if valid, false if the listing has been removed.
-async function verifyCineworldListing(url) {
-  try {
-    const u = new URL(url);
-    const site = u.searchParams.get("site") || u.searchParams.get("sitecode");
-    const sessionId = u.searchParams.get("id");
-    if (!site || !sessionId) return true; // can't verify, assume valid
-
-    const apiUrl = `https://experience.cineworld.co.uk/api/OrderMedia?theatreCode=${site}&sessionId=${sessionId}`;
-    const res = await fetch(apiUrl);
-    if (!res.ok) return false;
-
-    const data = await res.json();
-    // A valid listing returns session data; a removed one returns an error or empty
-    return !!(data && !data.error);
-  } catch {
-    return true; // on network error, assume valid
-  }
-}
-
 // Filter UKCA-only accessible performances for Cineworld venues, removing
 // listings that no longer exist on Cineworld's site (stale UKCA data).
 async function filterStaleCineworldListings(ukcaOnlyAccessible, venueId) {
@@ -878,7 +858,7 @@ async function filterStaleCineworldListings(ukcaOnlyAccessible, venueId) {
     ukcaOnlyAccessible.map(async (u) => {
       const url = u.bookingUrls[0];
       if (!url || !url.includes("cineworld.co.uk")) return { u, valid: true };
-      const valid = await verifyCineworldListing(url);
+      const valid = await verifyCineworldListing(url, venueId);
       return { u, valid };
     }),
   );
@@ -1271,6 +1251,11 @@ function formatReport(venueMatchResult, venueAnalyses, ukcaData) {
           `${analysis.vueBabyAutismCount} Vue morning babyFriendly vs AutismFriendly (UKCA wrong)`,
         );
       }
+      if (analysis.actOneSubtitledCount) {
+        infoParts.push(
+          `${analysis.actOneSubtitledCount} ActOne subtitled screenings UKCA tags as captioned (UKCA wrong)`,
+        );
+      }
       if (analysis.cineworldStaleAdCount) {
         infoParts.push(
           `${analysis.cineworldStaleAdCount} Cineworld AD mismatches verified as UKCA stale data`,
@@ -1396,6 +1381,8 @@ function formatReport(venueMatchResult, venueAnalyses, ukcaData) {
         notes.push(`${analysis.extraOnlyCount} extra-in-ours`);
       if (analysis.vueBabyAutismCount)
         notes.push(`${analysis.vueBabyAutismCount} Vue baby/autism`);
+      if (analysis.actOneSubtitledCount)
+        notes.push(`${analysis.actOneSubtitledCount} ActOne subtitled`);
       if (analysis.cineworldStaleAdCount)
         notes.push(`${analysis.cineworldStaleAdCount} stale CW AD`);
       if (analysis.cineworldAdApiBlocked)
@@ -1680,6 +1667,34 @@ async function main() {
       if (vueBabyAutism.length > 0) {
         analysis.vueBabyAutismCount = vueBabyAutism.length;
         analysis.accessibilityMismatch = vueOther;
+      }
+    }
+
+    // ActOne: UKCA tags the performances ActOne marks SB (subtitled) as
+    // ClosedCaption, and gives the ones it marks CC (captions) no caption tag.
+    // Our tags come from ActOne's own codes, so where we have `subtitled` a
+    // missing `hardOfHearing` is UKCA's mistake. Runs before the extra-only
+    // filter, which picks up the `subtitled` left behind.
+    if (m.venueId === "actonecinema.co.uk") {
+      const isMislabelled = (mm, mis) =>
+        mis.field === "hardOfHearing" &&
+        mis.type === "missing-in-ours" &&
+        mis.ukcaTag === "ClosedCaption" &&
+        mm.ours.accessibility.subtitled === true;
+
+      const kept = [];
+      let mislabelled = 0;
+      for (const mm of analysis.accessibilityMismatch) {
+        const remaining = mm.mismatches.filter(
+          (mis) => !isMislabelled(mm, mis),
+        );
+        if (remaining.length < mm.mismatches.length) mislabelled++;
+        if (remaining.length > 0) kept.push({ ...mm, mismatches: remaining });
+      }
+
+      if (mislabelled > 0) {
+        analysis.actOneSubtitledCount = mislabelled;
+        analysis.accessibilityMismatch = kept;
       }
     }
 

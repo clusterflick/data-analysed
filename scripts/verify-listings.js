@@ -2,29 +2,102 @@ const cheerio = require("cheerio");
 const { fromZonedTime } = require("date-fns-tz");
 const { fetchText } = require("scripts/common/utils");
 const { dailyCache } = require("scripts/common/cache");
+const {
+  withCamoufoxSession,
+} = require("scripts/common/get-page-with-camoufox");
+const { getAttributesFor } = require("./utils");
 const getPageWithPlaywright = require("./common/get-page-with-playwright");
 
 // ---------------------------------------------------------------------------
 // Cineworld listing verification
 // ---------------------------------------------------------------------------
 
-// Check if a Cineworld performance still exists via their API.
-// Returns true if valid, false if the listing has been removed.
-async function verifyCineworldListing(url) {
+const CINEWORLD_DOMAIN = "https://www.cineworld.co.uk";
+
+// Session ID as Cineworld writes it in its booking links, e.g. "046-256688".
+// Older links carried the two halves as query params instead.
+function getCineworldSessionId(url) {
+  const u = new URL(url);
+  const m = u.pathname.match(/\/order\/showtimes\/(\d+-\d+)/);
+  if (m) return m[1];
+  const site = u.searchParams.get("site") || u.searchParams.get("sitecode");
+  const id = u.searchParams.get("id");
+  return site && id ? `${site}-${id}` : null;
+}
+
+// Cineworld refuses plain requests to its API from some runners with a 403, in
+// which case the call is made from inside one of its pages in Camoufox, as the
+// retrieve in clusterflick/scripts does. `#___gatsby` is only on the real page,
+// so waiting for it waits out a bot challenge.
+async function fetchCineworldSchedule(venueId, url) {
+  const res = await fetch(url);
+  if (res.ok) return res.text();
+  if (res.status !== 403) throw new Error(`Unexpected ${res.status}`);
+
+  return withCamoufoxSession((getPage) =>
+    getPage(
+      `${CINEWORLD_DOMAIN}/cinemas`,
+      `cineworld-verify-${venueId}`,
+      async (page) => {
+        await page.waitForSelector("#___gatsby", { state: "attached" });
+        const result = await page.evaluate(async (apiUrl) => {
+          const response = await fetch(apiUrl);
+          return { status: response.status, body: await response.text() };
+        }, url);
+        if (result.status !== 200) {
+          throw new Error(`Unexpected ${result.status} from inside the page`);
+        }
+        return result.body;
+      },
+    ),
+  );
+}
+
+// Every session ID in the venue's live schedule for the next year. Fetched once
+// per venue however many listings are being checked.
+const cineworldSessions = new Map();
+function getCineworldSessions(venueId) {
+  if (!cineworldSessions.has(venueId)) {
+    const load = async () => {
+      const { cinemaId } = getAttributesFor(venueId);
+      const now = new Date();
+      const nextYear = new Date(now);
+      nextYear.setFullYear(now.getFullYear() + 1);
+      const params = new URLSearchParams({
+        theaters: JSON.stringify({ id: cinemaId, timeZone: "Europe/London" }),
+        from: `${now.toISOString().slice(0, 10)}T00:00:00`,
+        to: `${nextYear.toISOString().slice(0, 10)}T23:59:59`,
+      });
+      const body = await fetchCineworldSchedule(
+        venueId,
+        `${CINEWORLD_DOMAIN}/api/gatsby-source-boxofficeapi/schedule?${params}`,
+      );
+      const schedule = JSON.stringify(JSON.parse(body)[cinemaId] ?? null);
+      const ids = new Set(
+        [...schedule.matchAll(/\/order\/showtimes\/(\d+-\d+)/g)].map(
+          (m) => m[1],
+        ),
+      );
+      // An empty schedule would make every listing look stale
+      if (ids.size === 0) throw new Error("No sessions in the live schedule");
+      return ids;
+    };
+    cineworldSessions.set(venueId, load());
+  }
+  return cineworldSessions.get(venueId);
+}
+
+// Check if a Cineworld performance is still in the venue's live schedule.
+// Returns true if valid, false if the listing has been removed. If the schedule
+// can't be read the listing is assumed valid, with a warning.
+async function verifyCineworldListing(url, venueId) {
   try {
-    const u = new URL(url);
-    const site = u.searchParams.get("site") || u.searchParams.get("sitecode");
-    const sessionId = u.searchParams.get("id");
-    if (!site || !sessionId) return true; // can't verify, assume valid
-
-    const apiUrl = `https://experience.cineworld.co.uk/api/OrderMedia?theatreCode=${site}&sessionId=${sessionId}`;
-    const res = await fetch(apiUrl);
-    if (!res.ok) return false;
-
-    const data = await res.json();
-    return !!(data && !data.error);
-  } catch {
-    return true; // on network error, assume valid
+    const sessionId = getCineworldSessionId(url);
+    if (!sessionId) return true; // can't extract ID, assume valid
+    return (await getCineworldSessions(venueId)).has(sessionId);
+  } catch (err) {
+    console.warn(`  [Cineworld] Error verifying ${url}: ${err.message}`);
+    return true;
   }
 }
 
@@ -155,6 +228,9 @@ async function verifyCurzonListing(url) {
 // Odeon listing verification
 // ---------------------------------------------------------------------------
 
+const ODEON_ATTEMPTS = 3;
+const ODEON_RETRY_MS = 5_000;
+
 // Check if an Odeon showtime still exists via the Vista ocapi.
 async function verifyOdeonListing(url) {
   try {
@@ -162,7 +238,16 @@ async function verifyOdeonListing(url) {
     const showtimeId = u.searchParams.get("showtimeId");
     if (!showtimeId) return true; // can't extract ID, assume valid
     const apiUrl = `https://vwc.odeon.co.uk/WSVistaWebClient/ocapi/v1/showtimes/${showtimeId}`;
-    return await verifyVistaListing(url, apiUrl, "Odeon");
+    // The call from inside the page intermittently dies with "Failed to fetch",
+    // and the same listing verifies fine when asked again.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await verifyVistaListing(url, apiUrl, "Odeon");
+      } catch (err) {
+        if (attempt >= ODEON_ATTEMPTS) throw err;
+        await new Promise((resolve) => setTimeout(resolve, ODEON_RETRY_MS));
+      }
+    }
   } catch (err) {
     console.warn(`  [Odeon] Error verifying ${url}: ${err.message}`);
     return true;
@@ -340,6 +425,37 @@ async function verifyCastleCinemaListing(url) {
 }
 
 // ---------------------------------------------------------------------------
+// The Lexi Cinema listing verification
+// ---------------------------------------------------------------------------
+
+// The Lexi's home page carries its whole programme as JSON, one entry per
+// performance. The booking page is no use here: it answers 200 for a removed
+// performance too.
+let lexiHomePage = null;
+
+// Check if a Lexi performance is still in the venue's programme.
+async function verifyLexiListing(url) {
+  try {
+    const m = url.match(/TcsPerformance_(\d+)/);
+    if (!m) return true; // can't extract ID, assume valid
+    lexiHomePage ??= fetchText(
+      "https://thelexicinema.co.uk/TheLexiCinema.dll/Home",
+    );
+    const performanceIds = new Set(
+      [...(await lexiHomePage).matchAll(/TcsPerformance_(\d+)/g)].map(
+        (match) => match[1],
+      ),
+    );
+    // An empty programme would make every listing look stale
+    if (performanceIds.size === 0) throw new Error("No performances found");
+    return performanceIds.has(m[1]);
+  } catch (err) {
+    console.warn(`  [Lexi] Error verifying ${url}: ${err.message}`);
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 module.exports = {
   verifyCineworldListing,
@@ -352,4 +468,5 @@ module.exports = {
   verifyPrinceCharlesListing,
   verifyForestCinemaListing,
   verifyCastleCinemaListing,
+  verifyLexiListing,
 };

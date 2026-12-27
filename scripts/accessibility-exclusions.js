@@ -106,4 +106,40 @@ module.exports = [
       "across the film's run rather than the individual performance. " +
       "Reviewed 2026-07-12.",
   },
+  {
+    venueId: "barbican.org.uk",
+    // Previews (11), the members' screening (3899003) and the parent & baby
+    // screening (3900802).
+    perfIds: [
+      "3897202",
+      "3897602",
+      "3900201",
+      "3898801",
+      "3900401",
+      "3899001",
+      "3899201",
+      "3899401",
+      "3899601",
+      "3899801",
+      "3900001",
+      "3899003",
+      "3900802",
+    ],
+    fields: ["subtitled"],
+    reason:
+      "La Gradiva — UKCA tags every showtime Subtitled. The Barbican lists the " +
+      "film's languages (French, Italian, English, Neapolitan) but says nothing " +
+      "about subtitles on any of its pages, so there is nothing for us to " +
+      "record. Reviewed 2026-12-27.",
+  },
+  {
+    venueId: "barbican.org.uk",
+    perfIds: ["3885603"],
+    fields: ["audioDescription"],
+    reason:
+      "Members' Screening: Dune: Part Three (Sun 27 Dec 12:15) — no AD tag on " +
+      "the Barbican site for this performance, though the film's public " +
+      "screenings have one. UKCA appears to have applied AudioDescription " +
+      "across the whole film's run. Reviewed 2026-12-27.",
+  },
 ];
