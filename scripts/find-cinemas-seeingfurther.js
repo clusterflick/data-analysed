@@ -18,7 +18,10 @@ const { getAllCinemaAttributes } = require("scripts/cinemas");
 const { getAllSourceNames, getSourceAttributes } = require("scripts/sources");
 
 const PUBLICATION = "https://seeingfurther.substack.com";
-const ARCHIVE_PAGE_SIZE = 50;
+// Substack's archive API pages by cursor, and refuses a page of more than 25:
+// by December 2026 it no longer took `offset`, answering every request with a
+// 400.
+const ARCHIVE_PAGE_SIZE = 25;
 
 // ANSI colors, dropped when the report is being piped or redirected so a saved
 // copy doesn't carry escape codes through it.
@@ -229,14 +232,25 @@ function lookupHost(index, host) {
 
 async function getArchive() {
   const posts = [];
-  for (let offset = 0; ; offset += ARCHIVE_PAGE_SIZE) {
-    const page = await dailyCache(`seeingfurther-archive-${offset}`, () =>
-      fetchJson(
-        `${PUBLICATION}/api/v1/archive?sort=new&offset=${offset}&limit=${ARCHIVE_PAGE_SIZE}`,
-      ),
+  let cursor;
+  for (let pageNumber = 0; ; pageNumber++) {
+    const query = new URLSearchParams({
+      sort: "new",
+      limit: ARCHIVE_PAGE_SIZE,
+      ...(cursor && { cursor }),
+    });
+    const page = await dailyCache(
+      `seeingfurther-archive-page-${pageNumber}`,
+      () => fetchJson(`${PUBLICATION}/api/v1/archive?${query}`),
     );
-    posts.push(...page);
-    if (page.length < ARCHIVE_PAGE_SIZE) return posts;
+    if (!Array.isArray(page.posts)) {
+      throw new Error(
+        `Substack's archive answered page ${pageNumber} without a posts list - the response shape may have changed`,
+      );
+    }
+    posts.push(...page.posts);
+    if (!page.nextCursor) return posts;
+    cursor = page.nextCursor;
   }
 }
 
