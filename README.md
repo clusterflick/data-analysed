@@ -325,10 +325,10 @@ otherwise produce false positives:
   verified against the venue's own API to check whether they've been removed.
   Stale listings (removed from the venue but still in CG) are reported as
   informational rather than failures. Verification is capped at 25 per venue; if
-  exceeded, entries are kept unverified with a warning. A listing that can't be
-  checked (the site is down or refuses us, or the cap is exceeded) is labelled
-  "couldn't check" and still counts as missing, so a blocked check can't hide a
-  real gap.
+  exceeded, none of the venue's entries are checked and they're labelled "too
+  many to check". One that can't be checked because the site is down or refuses
+  us is labelled "couldn't check". Both still count as missing, so a skipped or
+  blocked check can't hide a real gap.
   - **Cineworld**: looked up by session ID in the venue's live schedule
     (`cineworld.co.uk/api/gatsby-source-boxofficeapi/schedule`, the one the
     retrieve reads), through Camoufox when a plain request is refused

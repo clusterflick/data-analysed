@@ -898,7 +898,7 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
   async function verifyListings(verifyFn, cap, label, concurrency = cap) {
     cgOnlyStaleLabel = label;
     if (cgOnlyGenuine.length > cap) {
-      for (const s of cgOnlyGenuine) s.isUnchecked = true;
+      for (const s of cgOnlyGenuine) s.isOverCap = true;
       cgOnlyStaleWarning = `Too many to verify (${cgOnlyGenuine.length} > cap ${cap}), shown unverified`;
     } else {
       const results = await mapWithLimit(
@@ -1012,6 +1012,7 @@ async function analyzeVenue(cgScreenings, ourShowings, now, venueId) {
         Math.abs(cg.timeMs - ours.time) > TIME_TOLERANCE_MS,
     ).length,
     cgOnlyCount: cgOnlyGenuine.length,
+    overCapCount: cgOnlyGenuine.filter((s) => s.isOverCap).length,
     uncheckedCount: cgOnlyGenuine.filter((s) => s.isUnchecked).length,
     cgOnlyKnownCount: cgOnlyKnown.length,
     cgOnlyStaleCount: cgOnlyStale.length,
@@ -1128,6 +1129,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
   let totalOursOnly = 0;
   let totalFindings = 0;
   let totalRetimed = 0;
+  let totalOverCap = 0;
   let totalUnchecked = 0;
 
   for (const analysis of Object.values(venueAnalyses)) {
@@ -1138,6 +1140,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
     totalOursOnly += analysis.ourOnlyCount;
     totalFindings += analysis.findingCount;
     totalRetimed += analysis.retimedCount;
+    totalOverCap += analysis.overCapCount;
     totalUnchecked += analysis.uncheckedCount;
   }
 
@@ -1146,6 +1149,11 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
   lines.push(
     `  CinemaGuide only:         ${totalCgOnly > 0 ? c.yellow : ""}${totalCgOnly}${c.reset}`,
   );
+  if (totalOverCap > 0) {
+    lines.push(
+      `    too many to check:      ${c.yellow}${totalOverCap}${c.reset} ${c.dim}(at venues over the cap on checks)${c.reset}`,
+    );
+  }
   if (totalUnchecked > 0) {
     lines.push(
       `    couldn't check:         ${c.yellow}${totalUnchecked}${c.reset} ${c.dim}(may have been removed by the venue)${c.reset}`,
@@ -1267,6 +1275,7 @@ function formatReport(venueMatchResult, venueAnalyses, cgData, previous) {
         for (const s of analysis.cgOnly.slice(0, 15)) {
           const labels = [
             !s.isFinding && "first seen this run",
+            s.isOverCap && "too many to check",
             s.isUnchecked && "couldn't check",
           ].filter(Boolean);
           lines.push(
