@@ -102,7 +102,21 @@ jobs:
       - uses: clusterflick/.github/setup-cache-paths@main
       - run: npm install
       - run: npx playwright install --with-deps
-      - uses: actions/download-artifact@v8
+
+      # The runners' connection drops now and then, and the action gives up at
+      # once when it does, so it gets a second go after a minute.
+      - name: Download comparison inputs
+        id: inputs
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: comparison-inputs
+      - name: Wait before retrying the download
+        if: steps.inputs.outcome == 'failure'
+        run: sleep 60
+      - name: Retry downloading comparison inputs
+        if: steps.inputs.outcome == 'failure'
+        uses: actions/download-artifact@v8
         with:
           name: comparison-inputs
 
