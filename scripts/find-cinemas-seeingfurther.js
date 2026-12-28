@@ -380,6 +380,71 @@ function classifyLink({ url, host }, { cinemaHosts, sourceHosts, allowlists }) {
   };
 }
 
+// Words that say nothing about which venue a name is, so a name that only
+// adds or drops one still reads as the same place.
+const FILLER_WORDS = new Set([
+  "a",
+  "and",
+  "at",
+  "cinema",
+  "london",
+  "of",
+  "the",
+  "university",
+]);
+
+function getNameWords(name) {
+  return new Set(
+    name
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/['’]/g, "")
+      .split(/[^a-z0-9]+/)
+      .filter((word) => word && !FILLER_WORDS.has(word))
+      // "Studio" and "Studios", "Algha's" and "Algha" are the same place
+      .map((word) => (word.length > 3 ? word.replace(/s$/, "") : word)),
+  );
+}
+
+function isSubset(smaller, larger) {
+  return [...smaller].every((word) => larger.has(word));
+}
+
+/**
+ * The cinema a newsletter's name for a venue probably refers to, when it
+ * matches none of our names exactly. The newsletter is written by hand, so it
+ * spells a venue the way people say it - "Picturehouse Hackney", "Finch Cafe",
+ * "Bloc Cinema, Queen Mary University of London" - and gives no coordinates
+ * to check against. A name counts when one part of it before a comma is a name
+ * we hold, or when all of the words of the shorter of the two names, at least
+ * two of them, are in the other. One word is too little to go on ("SET
+ * Lewisham" is not SET Peckham), and a name that fits more than one cinema
+ * fits none. These are reported apart from the venues we know, because each
+ * is a guess until someone adds the spelling to the cinema's
+ * alternativeNames.
+ */
+function findLikelyCinema(cinemas, venueName) {
+  const parts = venueName.split(",").map((part) => part.trim());
+  if (parts.length > 1) {
+    for (const part of parts) {
+      const cinema = part && findMatchingCinema(cinemas, part, null);
+      if (cinema) return cinema;
+    }
+  }
+
+  const words = getNameWords(venueName);
+  const candidates = cinemas.filter((cinema) =>
+    [cinema.name, ...(cinema.alternativeNames || [])].some((name) => {
+      const heldWords = getNameWords(name);
+      const [smaller, larger] =
+        heldWords.size < words.size ? [heldWords, words] : [words, heldWords];
+      return smaller.size >= 2 && isSubset(smaller, larger);
+    }),
+  );
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
 function classifyListing(listing, index) {
   const links = listing.booking.map((link) => classifyLink(link, index));
   const cinemaByHost = links.map(({ cinemas }) => cinemas).find(Boolean);
@@ -404,6 +469,10 @@ function classifyListing(listing, index) {
   const unambiguousHostCinema =
     hostCoversVenue && cinemaByHost?.length === 1 ? cinemaByHost[0] : undefined;
   const cinema = cinemaByName || unambiguousHostCinema;
+  const likelyCinema =
+    !cinema && listing.venueName
+      ? findLikelyCinema(index.cinemas, listing.venueName)
+      : undefined;
 
   // Knowing the venue and being able to reach the link are separate gaps: we
   // hold plenty of venues whose one-off hires are only ever sold through a
@@ -411,6 +480,7 @@ function classifyListing(listing, index) {
   return {
     ...listing,
     cinema,
+    likelyCinema,
     source,
     url: listing.booking[0].url,
     host: listing.booking[0].host,
@@ -574,8 +644,11 @@ function reportUncoveredOrganisers(listings) {
 function reportUnknownVenues(listings) {
   const reviewed = new Set(reviewedVenues.map(normalizeVenueName));
   const unknown = listings.filter(
-    ({ cinema, venueName }) =>
-      !cinema && venueName && !reviewed.has(normalizeVenueName(venueName)),
+    ({ cinema, likelyCinema, venueName }) =>
+      !cinema &&
+      !likelyCinema &&
+      venueName &&
+      !reviewed.has(normalizeVenueName(venueName)),
   );
   const groups = groupBy(unknown, ({ venueName }) =>
     normalizeVenueName(venueName),
@@ -603,6 +676,34 @@ function reportUnknownVenues(listings) {
     const posts = uniqueSorted(group.map(({ post }) => post.slug));
     lines.push(...field("seen in", posts.slice(0, 3).join(", ")));
     lines.push(...field("example", tidyUrl(group[0].url)), "");
+  }
+  return lines;
+}
+
+function reportLikelyKnown(listings) {
+  const reviewed = new Set(reviewedVenues.map(normalizeVenueName));
+  const likely = listings.filter(
+    ({ likelyCinema, venueName }) =>
+      likelyCinema && !reviewed.has(normalizeVenueName(venueName)),
+  );
+  const groups = groupBy(likely, ({ venueName }) =>
+    normalizeVenueName(venueName),
+  );
+  const lines = heading(
+    "Venues we probably hold under another name",
+    `${pluralize(groups.length, "venue")} — check each, then add the name to the cinema's alternativeNames`,
+  );
+  if (groups.length === 0) return [...lines, `  ${c.dim}None${c.reset}`];
+
+  for (const [, group] of groups) {
+    const names = uniqueSorted(group.map(({ venueName }) => venueName));
+    const { likelyCinema } = group[0];
+    lines.push(
+      entry(names.join(" / "), pluralize(group.length, "listing")),
+      ...field("cinema", `${likelyCinema.name} (${likelyCinema.id})`),
+      ...field("example", tidyUrl(group[0].url)),
+      "",
+    );
   }
   return lines;
 }
@@ -669,6 +770,7 @@ async function findCinemasSeeingFurther() {
       ...reportUnknownHosts(listings),
       ...reportUncoveredOrganisers(listings),
       ...reportUnknownVenues(listings),
+      ...reportLikelyKnown(listings),
       ...reportKnown(listings),
       "",
     ]),
