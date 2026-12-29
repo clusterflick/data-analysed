@@ -12,6 +12,7 @@ const nonMatchStatus = {
   "Classic Cinema Club At The Ealing Film &amp; Music Festival":
     "Not running -- its site doesn't resolve, and no recent events on its social media",
   "Das Kino": "Not running",
+  "Deptford Cinema": "Closed -- http://deptfordcinema.org/",
   Screen25: "Not running -- on hold indefinitely, per its Facebook page",
 };
 
