@@ -41,6 +41,10 @@ const closedCinemas = [
   // Odeon
   "ODEON Covent Garden",
   "ODEON Surrey Quays",
+  "ODEON Beckenham", // 2026
+  // Vue
+  "Vue – Croydon Grant’s", // 9 April 2026
+  "Vue – London Shepherds Bush", // West 12, 30 June 2026
 ];
 
 const normalize = (name) =>
@@ -98,7 +102,12 @@ async function findCinemasPearlAndDean() {
     .concat(pendingCinemas)
     .concat(closedCinemas)
     .reduce(
-      (mapping, name) => ({ ...mapping, [basicNormalize(name)]: true }),
+      // Keyed as the lookup below is, or a name with a dash or an apostrophe
+      // ("Vue – Croydon Grant’s") could never be excluded
+      (mapping, name) => ({
+        ...mapping,
+        [normalize(basicNormalize(name))]: true,
+      }),
       {},
     );
 
