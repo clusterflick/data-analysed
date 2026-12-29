@@ -52,6 +52,13 @@ const reviewedVenues = [
   "East London Canal",
   // An organiser, not a venue: its one listing gave no venue of its own
   "Damsel Collective",
+  // Checked 29 December 2026. An artist studio programme whose Whitgift
+  // Centre space is for exhibitions; its one screening was a guest's
+  "Conditions, 48 Whitgift Centre",
+  "Conditions",
+  // Where KONTEKST Collective, which has no venue of its own, has screened
+  "Media Research Building, Goldsmiths University",
+  "LNZRT Works, Unit 22",
 ];
 
 // Organisers missing from a source's list that have been looked at and aren't
