@@ -17,6 +17,14 @@ const pendingCinemas = [
   "Roof East Rooftop Cinema Club",
 ];
 
+// Listed by Pearl & Dean but not screening films, checked 29 December 2026
+const notScreeningCinemas = [
+  "London Coliseum", // Opera relays only
+  "Hayes Beck Theatre", // Theatre, pantomime and comedy; no films listed
+  "The Drive In", // Meridian Water: its domain now serves spam
+  "St. Luke’s Church Charlton", // No listings and no website
+];
+
 const closedCinemas = [
   // Independent cinemas
   "Throwley Yard Cinema",
@@ -55,8 +63,8 @@ const normalize = (name) =>
     .replace("odeon bfi ", "bfi ")
     .replace(" – ", " ")
     .replace(" - ", " ")
-    .replace("'", "'")
-    .replace("'", "")
+    .replace(/^the /, "")
+    .replace(/[’']/g, "")
     .replace(/ ealing$/, "")
     .replace(" london", "")
     .replace(/\([^)]+\)/g, "")
@@ -101,6 +109,7 @@ async function findCinemasPearlAndDean() {
   const excludedCinemas = []
     .concat(pendingCinemas)
     .concat(closedCinemas)
+    .concat(notScreeningCinemas)
     .reduce(
       // Keyed as the lookup below is, or a name with a dash or an apostrophe
       // ("Vue – Croydon Grant’s") could never be excluded
