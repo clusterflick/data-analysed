@@ -136,7 +136,7 @@ npm run find:seeingfurther -- 4      # Just the four most recent posts
 ```
 
 Posts are read through Substack's archive API and cached for the day. The report
-has four sections, each answering a different question:
+has five sections, each answering a different question:
 
 - **Sources we have no route to** — link hosts that match neither a cinema nor a
   source. A host fronting several venues, or handing each one its own subdomain,
@@ -158,6 +158,14 @@ has four sections, each answering a different question:
   drift away from them.
 - **Venues we don't know** — venue names that don't match any cinema we hold,
   annotated with whether a source we scrape could still reach them.
+- **Venues we probably hold under another name** — the newsletter is written by
+  hand and gives no coordinates, so a venue is often spelled the way people say
+  it ("Picturehouse Hackney", "Finch Cafe") rather than as any of our names. A
+  name counts when a part of it before a comma is one of our names, or when
+  every word of the shorter of the two names, at least two of them, is in the
+  other, and only when it fits a single cinema. Each is a guess until the
+  spelling is added to that cinema's `alternativeNames`, so they are kept out
+  of both the venues we know and the ones we don't.
 - **Venues we already know** — what matched, as a coverage check.
 
 Names that will never be a venue we hold — Canal Film Club's towpath, for

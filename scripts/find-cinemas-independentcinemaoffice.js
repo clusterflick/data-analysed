@@ -7,6 +7,10 @@ const { getAllCinemaNames, getCinema } = require("scripts/cinemas");
 
 const nonMatchStatus = {
   // Add any known closed or excluded venues here
+  "Catford Mews": "Closed -- October 2024",
+  "Deptford Cinema": "Closed -- http://deptfordcinema.org/",
+  "TAPE Collective":
+    "Not a venue -- a producer and distributor, whose films are in other cinemas",
 };
 
 async function findCinemasIndependentCinemaOffice() {
