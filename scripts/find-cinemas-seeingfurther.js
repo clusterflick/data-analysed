@@ -50,6 +50,21 @@ const reviewedVenues = [
   // Canal Film Club screen at a different towpath each time
   "Location released to ticket holders 48hrs before each event",
   "East London Canal",
+  // An organiser, not a venue: its one listing gave no venue of its own
+  "Damsel Collective",
+];
+
+// Organisers missing from a source's list that have been looked at and aren't
+// worth adding - one-off promoters with nothing listed now - keyed as the
+// report names them, so each run only shows what is still outstanding.
+const reviewedOrganisers = [
+  // Checked 29 December 2026: none had events listed
+  "slumpcinema",
+  "feministdurationreadinggroup",
+  "filmsforsudan",
+  "gazabiennalejinnaahuk",
+  // Damsel Collective's one CLIQ event, a share link naming no club
+  "https://share.thecliq.app/event/all-my-friends-are-witches",
 ];
 
 const MONTHS =
@@ -618,7 +633,10 @@ function reportUnknownHosts(listings) {
 }
 
 function reportUncoveredOrganisers(listings) {
-  const uncovered = listings.filter(({ uncovered }) => uncovered);
+  const reviewed = new Set(reviewedOrganisers);
+  const uncovered = listings.filter(
+    ({ uncovered }) => uncovered && !reviewed.has(uncovered.organiser),
+  );
   const lines = heading(
     "Organisers missing from a source's list",
     `${pluralize(uncovered.length, "listing")} — each is a slug to add to that source's retrieve.js`,
